@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Download and verify the Australian driving graph (about 1.1 GB).
+
+Run in an empty folder. Rerun in the same folder to resume the pinned release.
+See https://github.com/4wdsec/club-routing for data credits and usage.
+"""
+
+import argparse
+import hashlib
+import json
+import re
+from pathlib import Path
+from urllib.request import urlopen
+
+BASE = "https://github.com/4wdsec/club-routing/releases"
+
+
+def fetch(tag, name, size, digest):
+    print("Downloading", name, flush=True)
+    with urlopen(f"{BASE}/download/{tag}/{name}", timeout=120) as response:
+        data = response.read(size + 1)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError(f"Size or SHA-256 mismatch for {name}")
+    return data
+
+
+def main():
+    manifest = Path("routing.json")
+    if not manifest.exists():
+        with urlopen(f"{BASE}/latest/download/{manifest}", timeout=60) as response:
+            raw = response.read()
+        json.loads(raw)
+        manifest.write_bytes(raw)
+
+    m = json.loads(manifest.read_bytes())
+    tag = m["release"]
+    if m["schema"] != 1 or not re.fullmatch(r"australia-routing-[0-9]{14}", tag):
+        raise ValueError("Unexpected release or manifest schema")
+    folder = Path(tag)
+    folder.mkdir(exist_ok=True)
+
+    for key in ("config", "template"):
+        name = key + ".json"
+        data = fetch(tag, name, m[key]["bytes"], m[key]["sha256"])
+        (folder / name).write_bytes(data)
+
+    chunk = m["partBytes"]
+    files = [("graph.tar", m["bytes"])]
+    digests = m["parts"]
+    if sum((size + chunk - 1) // chunk for _, size in files) != len(digests):
+        raise ValueError("Unexpected part count")
+
+    i = 0
+    for name, size in files:
+        target = folder / name
+        partial = folder / (name + ".partial")
+        complete = target.exists()
+        path = target if complete else partial
+        whole = hashlib.sha256()
+        with path.open("rb" if complete else "a+b") as out:
+            for offset in range(0, size, chunk):
+                n = min(chunk, size - offset)
+                out.seek(offset)
+                data = out.read(n)
+                if len(data) != n or hashlib.sha256(data).hexdigest() != digests[i]:
+                    if complete:
+                        raise ValueError(f"Existing file failed verification: {path}")
+                    data = fetch(tag, f"routing-{i:04d}.part", n, digests[i])
+                    out.truncate(offset)
+                    out.seek(offset)
+                    out.write(data)
+                whole.update(data)
+                i += 1
+        if path.stat().st_size != size or whole.hexdigest() != m["sha256"]:
+            raise ValueError(f"Final verification failed for {path}")
+        if not complete:
+            partial.rename(target)
+        print("Verified", target)
+
+
+if __name__ == "__main__":
+    argparse.ArgumentParser(description=__doc__).parse_args()
+    try:
+        main()
+    except KeyboardInterrupt:
+        raise SystemExit("Stopped. Run again in this folder to resume.") from None
+    except (OSError, ValueError, KeyError) as error:
+        raise SystemExit(f"Download stopped: {error}") from None
